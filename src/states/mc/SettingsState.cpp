@@ -89,7 +89,7 @@ void SettingsState::buildUi(sets::Builder &b)
 
         if (b.beginButtons())
         {
-            if (info && info->version.length() > 0)
+            if (info && strlen(info->version) > 0)
             {
                 if (b.Button(UiTitles::Updates::UPGRADE))
                 {

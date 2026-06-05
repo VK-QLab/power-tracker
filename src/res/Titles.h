@@ -84,7 +84,7 @@ namespace UiTitles
     namespace Network
     {
         DEFINE_TITLE(TMP_WIFI_NAME, "PT_");
-        DEFINE_TITLE(DEFAULT_WIFI_PASS, "vk_testlab");
+        DEFINE_TITLE(DEFAULT_WIFI_PASS, "power_tracker");
         DEFINE_TITLE(AP_PREFIX, "AP: ");
         DEFINE_TITLE(IP_PREFIX, "IP: ");
     }

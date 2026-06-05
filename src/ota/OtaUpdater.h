@@ -34,10 +34,14 @@ public:
         SERVER_URL_NOT_SET,
     };
 
+    static constexpr size_t MAX_URL_LEN = 256;
+    // Максимальная длина версии
+    static constexpr size_t MAX_VERSION_LEN = 32;
+
     struct UpdateInfo
     {
-        String version;
-        String firmwareUrl;
+        char version[MAX_VERSION_LEN];
+        char firmwareUrl[MAX_URL_LEN];
         int buildNumber = 0;
     };
 
@@ -67,7 +71,7 @@ public:
 
     State getState() const { return state; }
     Error getError() const { return errorCode; }
-    String getErrorString() const;
+    const char *getErrorString() const;
 
 private:
     Context *const context;
@@ -82,11 +86,10 @@ private:
 
     UpdateInfo updateInfo;
 
-    String ensureHttpProtocol(const String &url);
-    String addUrlParams(const String &url, const String &params);
+    static void addUrlParams(const char *url, const char *params, char *out, size_t outSize);
 
-    bool fetchFirmwareInfo(const String &url, gson::ParserStream &parser);
-    bool compareVersions(const String &serverVersion, const int &serverBuild);
+    bool fetchFirmwareInfo(const char *url, gson::ParserStream &parser);
+    bool compareVersions(const char *serverVersion, const int &serverBuild);
     void resetUpdateInfo();
 
     void setState(State newState);

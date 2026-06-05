@@ -75,7 +75,7 @@ void OtaUpdater::tick()
         return;
     }
 
-    size_t now = millis();
+    auto now = millis();
     //if (now - lastCheckTime >= 30000) // for test imitations
     if (now - lastCheckTime >= checkIntervalMs)
     {
@@ -102,15 +102,33 @@ void OtaUpdater::checkForUpdates()
     setState(CHECKING);
     errorCode = NONE;
 
-    String serverUrl = context->db->get(OTA_CONFIG::server_url);
-    String urlParams = context->db->get(OTA_CONFIG::url_params);
-    if (urlParams.length() > 0)
+    char serverUrl[MAX_URL_LEN];
+    char urlParams[MAX_URL_LEN];
+    serverUrl[0] = '\0';
+    urlParams[0] = '\0';
+
+    // Читаем из БД в буферы (get() возвращает String, сохраняем во временную)
     {
-        serverUrl = addUrlParams(serverUrl, urlParams);
+        String tmp = context->db->get(OTA_CONFIG::server_url);
+        tmp.toCharArray(serverUrl, MAX_URL_LEN);
     }
+    {
+        String tmp = context->db->get(OTA_CONFIG::url_params);
+        tmp.toCharArray(urlParams, MAX_URL_LEN);
+    }
+
+    // Добавляем параметры к URL
+    if (strlen(urlParams) > 0)
+    {
+        char combined[MAX_URL_LEN];
+        addUrlParams(serverUrl, urlParams, combined, MAX_URL_LEN);
+        strncpy(serverUrl, combined, MAX_URL_LEN - 1);
+        serverUrl[MAX_URL_LEN - 1] = '\0';
+    }
+
     context->logger->print("[OtaUpd] URL: ");
     context->logger->println(serverUrl);
-    if (serverUrl.length() == 0)
+    if (strlen(serverUrl) == 0)
     {
         setError(SERVER_URL_NOT_SET);
         setState(ERROR);
@@ -124,27 +142,39 @@ void OtaUpdater::checkForUpdates()
         return;
     }
 
-    String version = parser["version"];
+    // Читаем версию и buildNumber из JSON
+    String versionStr = parser["version"];
     uint16_t buildNumber = parser["buildNumber"];
 
-    if (compareVersions(version, buildNumber))
+    if (compareVersions(versionStr.c_str(), buildNumber))
     {
         context->logger->print("[OtaUpd] Upd available: ");
         parser.stringify(*context->logger);
-        updateInfo.version = version;
+
+        // Копируем версию в updateInfo (без String)
+        strncpy(updateInfo.version, versionStr.c_str(), MAX_VERSION_LEN - 1);
+        updateInfo.version[MAX_VERSION_LEN - 1] = '\0';
         updateInfo.buildNumber = buildNumber;
-        String url = parser[BuildInfo::getPlatform()];
-        if (urlParams.length() > 0)
+
+        // Получаем URL бинарника для платформы
+        String urlStr = parser[BuildInfo::getPlatform()];
+        if (strlen(urlParams) > 0)
         {
-            url = addUrlParams(url, urlParams);
+            char urlBuf[MAX_URL_LEN];
+            urlStr.toCharArray(urlBuf, MAX_URL_LEN);
+            addUrlParams(urlBuf, urlParams, updateInfo.firmwareUrl, MAX_URL_LEN);
         }
-        updateInfo.firmwareUrl = url;
+        else
+        {
+            strncpy(updateInfo.firmwareUrl, urlStr.c_str(), MAX_URL_LEN - 1);
+            updateInfo.firmwareUrl[MAX_URL_LEN - 1] = '\0';
+        }
 
         setState(UPDATE_AVAILABLE);
 
         if (autoUpgradeEnabled)
         {
-            context->otaInstaller->upgrade(url);
+            context->otaInstaller->upgrade(updateInfo.firmwareUrl);
         }
     }
     else
@@ -157,14 +187,14 @@ void OtaUpdater::checkForUpdates()
 
 const OtaUpdater::UpdateInfo *OtaUpdater::getAvailableInfo() const
 {
-    if (updateInfo.version.length() == 0)
+    if (updateInfo.version[0] == '\0')
     {
         return nullptr;
     }
     return &updateInfo;
 }
 
-bool OtaUpdater::fetchFirmwareInfo(const String &url, gson::ParserStream &parser)
+bool OtaUpdater::fetchFirmwareInfo(const char *url, gson::ParserStream &parser)
 {
     context->logger->print("[OtaUpd] fetchFirmwareInfo: ");
     context->logger->println(url);
@@ -184,8 +214,7 @@ bool OtaUpdater::fetchFirmwareInfo(const String &url, gson::ParserStream &parser
         return false;
     }
 
-    // Логируем тип клиента
-    bool useSecure = url.startsWith("https://");
+    bool useSecure = (strncmp(url, "https://", 8) == 0);
     context->logger->print("[OtaUpd] Using ");
     context->logger->println(useSecure ? "WiFiClientSecure" : "WiFiClient");
 
@@ -224,7 +253,7 @@ bool OtaUpdater::fetchFirmwareInfo(const String &url, gson::ParserStream &parser
 #endif
 }
 
-bool OtaUpdater::compareVersions(const String &serverVersion, const int &serverBuild)
+bool OtaUpdater::compareVersions(const char *serverVersion, const int &serverBuild)
 {
     int currentBuild = BuildInfo::getBuildNumber();
     bool result = serverBuild > currentBuild;
@@ -239,41 +268,42 @@ bool OtaUpdater::compareVersions(const String &serverVersion, const int &serverB
 
 void OtaUpdater::resetUpdateInfo()
 {
-    updateInfo.version = "";
-    updateInfo.firmwareUrl = "";
+    updateInfo.version[0] = '\0';
+    updateInfo.firmwareUrl[0] = '\0';
     updateInfo.buildNumber = 0;
 }
 
-String OtaUpdater::ensureHttpProtocol(const String &url)
+void OtaUpdater::addUrlParams(const char *url, const char *params, char *out, size_t outSize)
 {
-    if (url.length() == 0)
+    if (params == nullptr || strlen(params) == 0)
     {
-        return url;
+        strncpy(out, url, outSize - 1);
+        out[outSize - 1] = '\0';
+        return;
     }
-    if (url.startsWith("http://") || url.startsWith("https://"))
-    {
-        return url;
-    }
-    return "http://" + url;
-}
 
-String OtaUpdater::addUrlParams(const String &url, const String &params)
-{
-    if (params.length() == 0)
+    size_t urlLen = strlen(url);
+    strncpy(out, url, outSize - 1);
+    out[outSize - 1] = '\0';
+
+    size_t remaining = outSize - urlLen - 1;
+    if (remaining < 2)
     {
-        return url;
+        return;
     }
-    String result = url;
-    if (result.indexOf('?') == -1)
+
+    if (strchr(url, '?') == nullptr)
     {
-        result += '?';
+        strncat(out, "?", remaining);
+        remaining--;
     }
     else
     {
-        result += '&';
+        strncat(out, "&", remaining);
+        remaining--;
     }
-    result += params;
-    return result;
+
+    strncat(out, params, remaining);
 }
 
 void OtaUpdater::setState(State newState)
@@ -293,7 +323,7 @@ void OtaUpdater::setError(Error code)
     context->logger->println(getErrorString());
 }
 
-String OtaUpdater::getErrorString() const
+const char *OtaUpdater::getErrorString() const
 {
     switch (errorCode)
     {

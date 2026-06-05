@@ -35,6 +35,17 @@ public:
 #endif
     }
 
+    uint32_t getFreeSketchSpace() const override
+    {
+#if defined(ESP8266)
+        return ESP.getFreeSketchSpace();
+#elif defined(ESP32)
+        // На ESP32 разметка разделов управляется через partition table,
+        // ограничения на размер скетча нет в том же смысле, что на ESP8266
+        return UINT32_MAX;
+#endif
+    }
+
     void setI2CFreq(const uint32_t &freqHz) override
     {
         Wire.setClock(freqHz);

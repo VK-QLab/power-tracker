@@ -2,13 +2,15 @@
 #include "states/mc/State.h"
 #include "Context.h"
 
+#define OTA_CHUNK_SIZE 256
+
 OtaInstaller::OtaInstaller(Context *const context) : context(context) {}
 
 OtaInstaller::~OtaInstaller()
 {
 }
 
-bool OtaInstaller::upgrade(const String &url)
+bool OtaInstaller::upgrade(const char *url)
 {
     if (state != IDLE && state != ERROR)
     {
@@ -16,7 +18,7 @@ bool OtaInstaller::upgrade(const String &url)
         return false;
     }
 
-    const size_t freeHeap = ESP.getFreeHeap();
+    const size_t freeHeap = context->board->getFreeHeap();
     const size_t requiredHeap = 10240; // 10 KB минимум
     if (freeHeap < requiredHeap)
     {
@@ -35,67 +37,227 @@ bool OtaInstaller::upgrade(const String &url)
     progress = 0;
     errorCode = NONE;
 
-    if (stateSwitcher) {
+    if (stateSwitcher)
+    {
         stateSwitcher->switchState(StateType::OtaUpdating);
     }
 
-    if (updaterCallback) {
+    if (updaterCallback)
+    {
         updaterCallback->onUpgradeStart();
     }
 
-#if defined(ESP8266) || defined(ESP32)
-    HTTP_UPDATE.onProgress([this](int cur, int total) {
-        if (total > 0)
-        {
-            this->progress = (cur * 100) / total;
-            if (this->updaterCallback) 
-            {
-                this->updaterCallback->onUpgradeProgress(this->progress);
-            }
-            if (this->progress % 10 == 0)
-            {
-                this->context->logger->print("[OtaInst] Progress: ");
-                this->context->logger->print(this->progress);
-                this->context->logger->println("%");
-            }
-        }
-    });
+    bool success = downloadAndInstall(url);
 
-    HTTP_UPDATE.rebootOnUpdate(true);
+    if (updaterCallback)
+    {
+        updaterCallback->onUpgradeEnd(success);
+    }
 
-    WiFiClient *selectedClient = context->clientProvider->getClient(url);
-
-    context->logger->println("[OtaInst] Calling HTTP_UPDATE.update...");
-    t_httpUpdate_return ret = HTTP_UPDATE.update(*selectedClient, url);
-    context->logger->print("[OtaInst] HTTP_UPDATE.update returned: ");
-    context->logger->println(ret);
-
-    bool success = ret == HTTP_UPDATE_OK;
     if (success)
     {
-        context->logger->print("[OtaInst] ");
-        context->logger->println("Upgrade successful");
+        context->logger->println("[OtaInst] Upgrade ok, rebooting...");
+        delay(100);
+        ESP.restart();
     }
     else
     {
-        context->logger->print("[OtaInst] Upgrade failed, HTTP update return: ");
-        context->logger->println(ret);
+        context->logger->println("[OtaInst] Upgrade fail");
         setError(UPDATE_FAILED);
         setState(ERROR);
     }
 
-    if (updaterCallback) 
-    {
-        updaterCallback->onUpgradeEnd(success);
-    }
     return success;
-#else
+}
+
+bool OtaInstaller::downloadAndInstall(const char *url)
+{
+#if !defined(ESP8266) && !defined(ESP32)
     setError(PLATFORM_UNSUPPORTED);
     setState(ERROR);
-    context->logger->print("[OtaInst] ");
-    context->logger->println("Platform unsupported");
+    context->logger->println("[OtaInst] Platform unsupported");
     return false;
 #endif
+
+    WiFiClient *selectedClient = context->clientProvider->getClient(url);
+    if (selectedClient == nullptr)
+    {
+        context->logger->println("[OtaInst] No WifiClient for OTA");
+        return false;
+    }
+
+    HTTPClient http;
+    if (!http.begin(*selectedClient, url))
+    {
+        context->logger->println("[OtaInst] http.begin failed");
+        return false;
+    }
+
+    http.setTimeout(5000);
+    context->logger->println("[OtaInst] Sending HTTP GET for firmware...");
+    int httpCode = http.GET();
+    if (httpCode != HTTP_CODE_OK)
+    {
+        context->logger->print("[OtaInst] HTTP GET failed, code: ");
+        context->logger->println(httpCode);
+        http.end();
+        return false;
+    }
+
+    int totalSize = http.getSize();
+    context->logger->print("[OtaInst] Firmware size: ");
+    context->logger->print(totalSize);
+    context->logger->println(" bytes");
+
+    if (totalSize <= 0)
+    {
+        context->logger->println("[OtaInst] Invalid firmware size");
+        http.end();
+        return false;
+    }
+
+    size_t otaSize = totalSize;
+#if defined(ESP8266)
+    // На ESP8266 нужно учитывать свободное место в sketch
+    size_t maxSketchSpace = (context->board->getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+    if ((size_t)totalSize > maxSketchSpace)
+    {
+        context->logger->print("[OtaInst] Firmware too large: ");
+        context->logger->print(totalSize);
+        context->logger->print(" > max ");
+        context->logger->println(maxSketchSpace);
+        http.end();
+        return false;
+    }
+    otaSize = totalSize;
+#else
+    // ESP32 — UPDATE_SIZE_UNKNOWN, Update сам определит
+    otaSize = UPDATE_SIZE_UNKNOWN;
+#endif
+
+    if (!Update.begin(otaSize, U_FLASH))
+    {
+        context->logger->println("[OtaInst] Update.begin failed");
+        http.end();
+        return false;
+    }
+
+#if defined(ESP8266)
+    // Асинхронный режим для ESP8266 — чтобы yield() работал
+    Update.runAsync(true);
+#endif
+
+    setState(INSTALLING);
+    context->logger->println("[OtaInst] Downloading and installing...");
+
+    WiFiClient *stream = http.getStreamPtr();
+
+#if defined(ESP8266)
+    // ESP8266: Update.writeStream() сам вызывает yield() и onProgress()
+    // (Updater.cpp строка 579)
+    Update.onProgress([this](size_t progressBytes, size_t totalBytes) {
+        int newProgress = (totalBytes > 0) ? (progressBytes * 100 / totalBytes) : 0;
+        if (newProgress != progress)
+        {
+            progress = newProgress;
+            if (updaterCallback)
+            {
+                updaterCallback->onUpgradeProgress(progress);
+            }
+            if (progress % 10 == 0)
+            {
+                context->logger->print("[OtaInst] Progress: ");
+                context->logger->print(progress);
+                context->logger->println("%");
+            }
+        }
+    });
+
+    size_t written = Update.writeStream(*stream);
+    if (written != (size_t)totalSize)
+    {
+        context->logger->print("[OtaInst] writeStream wrote ");
+        context->logger->print(written);
+        context->logger->print(" of ");
+        context->logger->println(totalSize);
+        http.end();
+        return false;
+    }
+#else
+    // ESP32: writeStream() НЕ вызывает onProgress и НЕ вызывает yield(),
+    // поэтому используем ручной цикл
+    int downloaded = 0;
+    int lastReportedProgress = -1;
+    uint8_t buf[OTA_CHUNK_SIZE];
+
+    while (downloaded < totalSize)
+    {
+        size_t available = stream->available();
+        if (available > 0)
+        {
+            size_t toRead = (available > OTA_CHUNK_SIZE) ? OTA_CHUNK_SIZE : available;
+            size_t bytesRead = stream->readBytes(buf, toRead);
+
+            size_t written = Update.write(buf, bytesRead);
+            if (written != bytesRead)
+            {
+                context->logger->print("[OtaInst] Update.write failed: wrote ");
+                context->logger->print(written);
+                context->logger->print(" of ");
+                context->logger->println(bytesRead);
+                http.end();
+                return false;
+            }
+
+            downloaded += written;
+            progress = (downloaded * 100) / totalSize;
+
+            // Отчитываемся о прогрессе не чаще чем раз в 1%
+            if (progress != lastReportedProgress)
+            {
+                lastReportedProgress = progress;
+                if (updaterCallback)
+                {
+                    updaterCallback->onUpgradeProgress(progress);
+                }
+                if (progress % 10 == 0)
+                {
+                    context->logger->print("[OtaInst] Progress: ");
+                    context->logger->print(progress);
+                    context->logger->println("%");
+                }
+            }
+        }
+        else
+        {
+            // Ждём данные — даём watchdog'у сброситься
+            delay(1);
+        }
+
+        // Даём системе время на обслуживание WiFi и watchdog
+        yield();
+    }
+#endif
+
+    http.end();
+
+    context->logger->println("[OtaInst] Download complete...");
+
+    if (!Update.end(true))
+    {
+        context->logger->print("[OtaInst] Update.end failed: ");
+        context->logger->println(Update.getError());
+        return false;
+    }
+
+    progress = 100;
+    if (updaterCallback)
+    {
+        updaterCallback->onUpgradeProgress(100);
+    }
+
+    context->logger->println("[OtaInst] Upd successful!");
+    return true;
 }
 
 void OtaInstaller::reset()
@@ -111,7 +273,7 @@ void OtaInstaller::setState(State newState)
     state = newState;
 }
 
-String OtaInstaller::getError() const
+const char *OtaInstaller::getError() const
 {
     switch (errorCode)
     {
@@ -135,7 +297,7 @@ void OtaInstaller::setError(Error code)
     context->logger->println(code);
 }
 
-void OtaInstaller::setStateSwitcher(StateSwitcher* switcher)
+void OtaInstaller::setStateSwitcher(StateSwitcher *switcher)
 {
     stateSwitcher = switcher;
 }

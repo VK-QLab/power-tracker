@@ -8,12 +8,10 @@
 // Platform-specific includes
 #if defined(ESP8266)
 #include <ESP8266HTTPClient.h>
-#include <ESP8266httpUpdate.h>
-#define HTTP_UPDATE ESPhttpUpdate
+#include <Updater.h>
 #elif defined(ESP32)
 #include <HTTPClient.h>
 #include <Update.h>
-#define HTTP_UPDATE HTTPUpdate
 #else
 #error "Unsupported platform for OTA"
 #endif
@@ -51,7 +49,7 @@ public:
     OtaInstaller(Context *const context);
     ~OtaInstaller();
 
-    bool upgrade(const String &url);
+    bool upgrade(const char *url);
 
     int getProgress() const { return progress; }
 
@@ -61,7 +59,7 @@ public:
 
     Error getErrorCode() const { return errorCode; }
 
-    String getError() const;
+    const char *getError() const;
 
     void reset();
 
@@ -80,4 +78,6 @@ private:
 
     void setState(State newState);
     void setError(Error code);
+
+    bool downloadAndInstall(const char *url);
 };
